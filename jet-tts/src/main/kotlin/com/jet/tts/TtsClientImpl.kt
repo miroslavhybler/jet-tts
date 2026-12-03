@@ -20,11 +20,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshots.SnapshotStateMap
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import java.util.Locale
+import kotlin.time.Duration.Companion.milliseconds
 
 
 /**
@@ -76,6 +79,7 @@ internal class TtsClientImpl internal constructor(
     private companion object {
         private const val WARM_UP_UTTERANCE_ID: String = "com.jet.tts.WARM_UP"
         private const val WARM_UP_TEXT: String = "warm up"
+        private const val WARM_UP_TIMEOUT_MS: Long = 5_000
     }
 
 
@@ -85,6 +89,12 @@ internal class TtsClientImpl internal constructor(
      * @since 1.0.0
      */
     private val initDeferred = CompletableDeferred<Boolean>()
+
+    /**
+     * Bounds the wait for warm-up callbacks. Canceled when the client is released.
+     * Normal completion of [initDeferred] ends this job without waiting for the timeout.
+     */
+    private var warmUpTimeoutJob: Job? = null
 
     /**
      * Identifies the current playback lifetime. [stopOnDispose] and [release] advance this value
@@ -648,6 +658,8 @@ internal class TtsClientImpl internal constructor(
         Log.i("TtsClient", "release()")
         isReleased = true
         playbackGeneration++
+        warmUpTimeoutJob?.cancel()
+        warmUpTimeoutJob = null
         this.tts.stop()
         this.tts.shutdown()
         this.contentMap = mutableStateMapOf()
@@ -684,9 +696,22 @@ internal class TtsClientImpl internal constructor(
 
     /**
      * Primes the configured TTS voice with an inaudible synthesis request. Client operations remain
-     * suspended on [initDeferred] until the request completes or fails.
+     * suspended on [initDeferred] until the request completes, fails, or exceeds
+     * [WARM_UP_TIMEOUT_MS]. A timeout allows normal speech requests to proceed even if the engine
+     * never delivers a terminal callback; late warm-up callbacks remain isolated from UI state.
      */
     private fun warmUp() {
+        if (isReleased) return
+
+        warmUpTimeoutJob = coroutineScope.launch {
+            val completed = withTimeoutOrNull(timeout = WARM_UP_TIMEOUT_MS.milliseconds) {
+                initDeferred.await()
+            }
+            if (completed == null && !isReleased) {
+                Log.w("TtsClient", "TTS warm-up timed out; continuing without warm-up")
+                finishWarmUp()
+            }
+        }
         val params = Bundle().apply {
             putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 0f)
         }
@@ -924,7 +949,8 @@ internal class TtsClientImpl internal constructor(
         coroutineScope.launch {
             val initResult = initDeferred.await()
             if (isReleased || (isPlaybackOperation &&
-                        (isInDisposeState || requestGeneration != playbackGeneration))) {
+                        (isInDisposeState || requestGeneration != playbackGeneration))
+            ) {
                 return@launch
             }
             if (initResult) {
