@@ -77,7 +77,7 @@ internal class TtsClientImpl internal constructor(
 
 
     private companion object {
-        private const val WARM_UP_UTTERANCE_ID: String = "com.jet.tts.WARM_UP"
+        private const val WARM_UP_UTTERANCE_ID: String = EngineUtteranceIds.WARM_UP
         private const val WARM_UP_TEXT: String = "warm up"
         private const val WARM_UP_TIMEOUT_MS: Long = 5_000
     }
@@ -164,6 +164,7 @@ internal class TtsClientImpl internal constructor(
             ) {
                 if (utteranceId == WARM_UP_UTTERANCE_ID) return
 
+                val utteranceId = EngineUtteranceIds.decode(id = utteranceId)
                 val utterance = contentMap[utteranceId] ?: return
                 currentStartIndex = start
                 currentEndIndex = end
@@ -187,6 +188,7 @@ internal class TtsClientImpl internal constructor(
             override fun onStart(utteranceId: String) {
                 if (utteranceId == WARM_UP_UTTERANCE_ID) return
 
+                val utteranceId = EngineUtteranceIds.decode(id = utteranceId)
                 Log.d("TtsClient", "onStart: $utteranceId")
                 currentUtteranceId = utteranceId
                 mUtteranceRange.value = UtteranceProgress(
@@ -208,6 +210,7 @@ internal class TtsClientImpl internal constructor(
                     return
                 }
 
+                val utteranceId = EngineUtteranceIds.decode(id = utteranceId)
                 Log.d("TtsClient", "onDone: $utteranceId")
                 if (!isUsingResume && contentMap.contains(key = utteranceId)) {
                     contentMap.remove(key = utteranceId)
@@ -227,6 +230,7 @@ internal class TtsClientImpl internal constructor(
                     return
                 }
 
+                val utteranceId = utteranceId?.let(block = EngineUtteranceIds::decode)
                 Log.w("TtsClient", "onError: $utteranceId")
                 isSpeaking = false
             }
@@ -441,7 +445,7 @@ internal class TtsClientImpl internal constructor(
                     QueueMode.ADD -> TextToSpeech.QUEUE_ADD
                 },
                 params,
-                utteranceId,
+                EngineUtteranceIds.encode(id = utteranceId),
             )
             isSpeaking = true
         }
@@ -806,7 +810,7 @@ internal class TtsClientImpl internal constructor(
                 textToBeSpoken,
                 TextToSpeech.QUEUE_FLUSH,
                 null,
-                utteranceId
+                EngineUtteranceIds.encode(id = utteranceId)
             )
             isSpeaking = true
 
@@ -820,7 +824,7 @@ internal class TtsClientImpl internal constructor(
                         nextUtterance.content,
                         TextToSpeech.QUEUE_ADD,
                         null,
-                        nextUtterance.utteranceId,
+                        EngineUtteranceIds.encode(id = nextUtterance.utteranceId),
                     )
                 }
 
