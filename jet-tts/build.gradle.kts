@@ -60,7 +60,7 @@ afterEvaluate {
                 from(components.getByName("release"))
                 groupId = "com.jet"
                 artifactId = "tts"
-                version = "1.0.1"
+                version = "1.0.2"
                 pom {
                     description.set("Jitpack.io deploy")
                 }
