@@ -20,11 +20,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshots.SnapshotStateMap
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import java.util.Locale
+import kotlin.time.Duration.Companion.milliseconds
 
 
 /**
@@ -74,8 +77,9 @@ internal class TtsClientImpl internal constructor(
 
 
     private companion object {
-        private const val WARM_UP_UTTERANCE_ID: String = "com.jet.tts.WARM_UP"
+        private const val WARM_UP_UTTERANCE_ID: String = EngineUtteranceIds.WARM_UP
         private const val WARM_UP_TEXT: String = "warm up"
+        private const val WARM_UP_TIMEOUT_MS: Long = 5_000
     }
 
 
@@ -85,6 +89,25 @@ internal class TtsClientImpl internal constructor(
      * @since 1.0.0
      */
     private val initDeferred = CompletableDeferred<Boolean>()
+
+    /**
+     * Bounds the wait for warm-up callbacks. Canceled when the client is released.
+     * Normal completion of [initDeferred] ends this job without waiting for the timeout.
+     */
+    private var warmUpTimeoutJob: Job? = null
+
+    /**
+     * Identifies the current playback lifetime. [stopOnDispose] and [release] advance this value
+     * before stopping the engine so queued playback operations from the previous lifetime are
+     * discarded, even if a new screen initializes the shared client before they resume.
+     */
+    private var playbackGeneration: Long = 0
+
+    /**
+     * True after [release]. Prevents operations waiting for initialization or warm-up from
+     * accessing the engine after it has been shut down.
+     */
+    private var isReleased: Boolean = false
 
 
     /**
@@ -141,6 +164,7 @@ internal class TtsClientImpl internal constructor(
             ) {
                 if (utteranceId == WARM_UP_UTTERANCE_ID) return
 
+                val utteranceId = EngineUtteranceIds.decode(id = utteranceId)
                 val utterance = contentMap[utteranceId] ?: return
                 currentStartIndex = start
                 currentEndIndex = end
@@ -164,6 +188,7 @@ internal class TtsClientImpl internal constructor(
             override fun onStart(utteranceId: String) {
                 if (utteranceId == WARM_UP_UTTERANCE_ID) return
 
+                val utteranceId = EngineUtteranceIds.decode(id = utteranceId)
                 Log.d("TtsClient", "onStart: $utteranceId")
                 currentUtteranceId = utteranceId
                 mUtteranceRange.value = UtteranceProgress(
@@ -185,6 +210,7 @@ internal class TtsClientImpl internal constructor(
                     return
                 }
 
+                val utteranceId = EngineUtteranceIds.decode(id = utteranceId)
                 Log.d("TtsClient", "onDone: $utteranceId")
                 if (!isUsingResume && contentMap.contains(key = utteranceId)) {
                     contentMap.remove(key = utteranceId)
@@ -204,6 +230,7 @@ internal class TtsClientImpl internal constructor(
                     return
                 }
 
+                val utteranceId = utteranceId?.let(block = EngineUtteranceIds::decode)
                 Log.w("TtsClient", "onError: $utteranceId")
                 isSpeaking = false
             }
@@ -396,7 +423,7 @@ internal class TtsClientImpl internal constructor(
             return
         }
 
-        waitUntilInitialized {
+        waitUntilInitialized(isPlaybackOperation = true) {
             val existingUtterance = contentMap[utteranceId]
             if (queueMode == QueueMode.FLUSH) {
                 //Queue flush requested, we have to clear all previous utterances.
@@ -418,7 +445,7 @@ internal class TtsClientImpl internal constructor(
                     QueueMode.ADD -> TextToSpeech.QUEUE_ADD
                 },
                 params,
-                utteranceId,
+                EngineUtteranceIds.encode(id = utteranceId),
             )
             isSpeaking = true
         }
@@ -613,7 +640,7 @@ internal class TtsClientImpl internal constructor(
      */
     public override fun stop(): Unit {
         Log.i("TtsClient", "stop()")
-        waitUntilInitialized {
+        waitUntilInitialized(isPlaybackOperation = true) {
             val wasSpeaking = isSpeaking
             tts.stop()
 
@@ -633,6 +660,10 @@ internal class TtsClientImpl internal constructor(
      */
     public fun release(): Unit {
         Log.i("TtsClient", "release()")
+        isReleased = true
+        playbackGeneration++
+        warmUpTimeoutJob?.cancel()
+        warmUpTimeoutJob = null
         this.tts.stop()
         this.tts.shutdown()
         this.contentMap = mutableStateMapOf()
@@ -669,9 +700,22 @@ internal class TtsClientImpl internal constructor(
 
     /**
      * Primes the configured TTS voice with an inaudible synthesis request. Client operations remain
-     * suspended on [initDeferred] until the request completes or fails.
+     * suspended on [initDeferred] until the request completes, fails, or exceeds
+     * [WARM_UP_TIMEOUT_MS]. A timeout allows normal speech requests to proceed even if the engine
+     * never delivers a terminal callback; late warm-up callbacks remain isolated from UI state.
      */
     private fun warmUp() {
+        if (isReleased) return
+
+        warmUpTimeoutJob = coroutineScope.launch {
+            val completed = withTimeoutOrNull(timeout = WARM_UP_TIMEOUT_MS.milliseconds) {
+                initDeferred.await()
+            }
+            if (completed == null && !isReleased) {
+                Log.w("TtsClient", "TTS warm-up timed out; continuing without warm-up")
+                finishWarmUp()
+            }
+        }
         val params = Bundle().apply {
             putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 0f)
         }
@@ -704,6 +748,8 @@ internal class TtsClientImpl internal constructor(
      */
     internal override fun stopOnDispose(): Unit {
         Log.i("TtsClient", "stopOnDispose()")
+        // Invalidate queued requests before stop can release warm-up waiters.
+        playbackGeneration++
         val wasSpeaking = isSpeaking
         this.state?.let { mState ->
             if (wasSpeaking) {
@@ -759,12 +805,12 @@ internal class TtsClientImpl internal constructor(
         currentEndIndex = 0
         val textToBeSpoken = text.toSubstring(startIndex = startIndex)
 
-        waitUntilInitialized {
+        waitUntilInitialized(isPlaybackOperation = true) {
             tts.speak(
                 textToBeSpoken,
                 TextToSpeech.QUEUE_FLUSH,
                 null,
-                utteranceId
+                EngineUtteranceIds.encode(id = utteranceId)
             )
             isSpeaking = true
 
@@ -778,7 +824,7 @@ internal class TtsClientImpl internal constructor(
                         nextUtterance.content,
                         TextToSpeech.QUEUE_ADD,
                         null,
-                        nextUtterance.utteranceId,
+                        EngineUtteranceIds.encode(id = nextUtterance.utteranceId),
                     )
                 }
 
@@ -889,16 +935,28 @@ internal class TtsClientImpl internal constructor(
 
 
     /**
-     * Waits until TTS engine is initialized before calling a [block]
+     * Waits until the TTS engine is initialized and optional warm-up has finished before calling
+     * [block]. All waiting operations are discarded if the client has been released.
+     * @param isPlaybackOperation Whether this operation controls playback, including starting,
+     * navigating, or stopping speech. When true, the operation is also discarded if the client
+     * is disposed or its playback generation has changed since this function was called.
+     * Configuration operations can use false to survive screen disposal on a shared client.
      * @param block Function holding some operation that can run only after [tts] is properly
      * initialized.
      * @since 1.0.0
      */
     private fun waitUntilInitialized(
+        isPlaybackOperation: Boolean = false,
         block: suspend CoroutineScope.() -> Unit,
     ): Unit {
+        val requestGeneration = playbackGeneration
         coroutineScope.launch {
             val initResult = initDeferred.await()
+            if (isReleased || (isPlaybackOperation &&
+                        (isInDisposeState || requestGeneration != playbackGeneration))
+            ) {
+                return@launch
+            }
             if (initResult) {
                 block()
             } else {
